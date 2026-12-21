@@ -1,1 +1,23 @@
-
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Build
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace 2>&1 | tee build-log.txt
+      - name: Name APK
+        run: cp build/outputs/apk/debug/*-debug.apk CochuShipSandbox.apk
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with: { name: CochuShipSandbox-APK, path: CochuShipSandbox.apk }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: error-log, path: build-log.txt }
