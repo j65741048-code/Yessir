@@ -18,8 +18,177 @@ put('AndroidManifest.xml', '''<manifest xmlns:android="http://schemas.android.co
       android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
+    <activity android:name=".BuilderActivity" android:screenOrientation="sensorLandscape"
+      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"/>
   </application>
 </manifest>'''.getBytes('UTF-8'))
+put('java/Builder.kt', '''package com.cochu.shipsandbox
+
+import android.app.*
+import android.content.Context
+import android.graphics.*
+import android.os.Bundle
+import android.view.*
+import java.io.File
+import kotlin.math.*
+
+object Design { var fresh = false; var ship: Bitmap? = null }
+
+class BuilderActivity : Activity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        val v = BuilderView(this); setContentView(v); v.start()
+    }
+}
+
+class BuilderView(private val act: Activity) : View(act) {
+    private val gw = 158; private val gh = 50
+    private var g = IntArray(gw * gh)
+    private val undo = ArrayList<IntArray>()
+    private val file = File(act.filesDir, "design.png")
+    private val paint = Paint()
+    private val tools = arrayOf("PEN", "ERASE", "FILL", "MOVE", "ZOOM", "UNDO", "CLEAR", "SIZE", "NEW", "LAUNCH", "BACK")
+    private val colors = intArrayOf(0xFF1A1A1A.toInt(), 0xFFCC1F00.toInt(), 0xFF6E0000.toInt(), 0xFFE5E5E5.toInt(),
+        0xFF8C6432.toInt(), 0xFF3C8CDC.toInt(), 0xFF22DD11.toInt(), 0xFFFFD200.toInt(), 0xFF787878.toInt())
+    private var tool = 0; private var color = 0; private var brush = 1; private var zoom = 1f
+    private var px = 0f; private var py = 0f; private var lx = 0f; private var ly = 0f
+
+    fun start() {
+        if (file.exists()) BitmapFactory.decodeFile(file.path)?.let { if (it.width == gw && it.height == gh) it.getPixels(g, 0, gw, 0, 0, gw, gh) }
+        choose()
+    }
+    private fun choose() {
+        val opts = arrayOf("Start from scratch", "Hull generator", "Continue my last design")
+        AlertDialog.Builder(act).setTitle("SHIP BUILDER").setItems(opts) { _, i ->
+            if (i == 0) { keep(); g = IntArray(gw * gh) }
+            if (i == 1) AlertDialog.Builder(act).setTitle("HULL GENERATOR")
+                .setItems(arrayOf("Classic ocean liner", "Lorotanic", "Tugboat", "Cruise ship")) { _, h -> keep(); hull(h); invalidate() }.show()
+            invalidate()
+        }.show()
+    }
+    private fun keep() { undo.add(g.clone()); if (undo.size > 30) undo.removeAt(0) }
+    private fun bitmap(): Bitmap = Bitmap.createBitmap(g, gw, gh, Bitmap.Config.ARGB_8888)
+    private fun save() { file.outputStream().use { bitmap().compress(Bitmap.CompressFormat.PNG, 100, it) } }
+
+    private fun hull(type: Int) {
+        val b = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b); val p = Paint()
+        fun shape(col: Int, vararg v: Int) {
+            val path = Path(); path.moveTo(v[0].toFloat(), v[1].toFloat())
+            for (i in 2 until v.size step 2) path.lineTo(v[i].toFloat(), v[i + 1].toFloat())
+            path.close(); p.color = colors[col]; c.drawPath(path, p)
+        }
+        fun band(col: Int, top: Int, bottom: Int) {
+            p.color = colors[col]; p.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+            c.drawRect(0f, top.toFloat(), gw.toFloat(), bottom.toFloat(), p); p.xfermode = null
+        }
+        when (type) {
+            0 -> { shape(0, 6, 30, 151, 28, 149, 45, 143, 49, 14, 49, 8, 44, 10, 37); band(1, 40, 50); band(3, 28, 31) }
+            1 -> { shape(6, 4, 31, 146, 30, 148, 45, 142, 49, 14, 49, 7, 43, 7, 37); band(2, 41, 50); band(7, 31, 33)
+                   shape(3, 4, 31, 10, 31, 10, 40, 7, 37)
+                   shape(6, 142, 31, 146, 27, 152, 27, 156, 32, 154, 40, 147, 41)
+                   shape(7, 152, 33, 157, 35, 156, 40, 150, 42, 149, 37)
+                   shape(3, 148, 29, 152, 29, 152, 33, 148, 33); shape(0, 149, 30, 151, 30, 151, 32, 149, 32) }
+            2 -> { shape(0, 48, 37, 66, 39, 96, 38, 112, 34, 108, 45, 102, 49, 56, 49, 50, 44); band(1, 43, 50); band(4, 37, 39) }
+            else -> { shape(3, 8, 23, 140, 23, 154, 27, 146, 38, 143, 49, 12, 49, 8, 44); band(5, 40, 42); band(1, 45, 50)
+                      p.color = colors[5]; for (x in 16 until 136 step 6) c.drawRect(x.toFloat(), 29f, x + 3f, 31f, p) }
+        }
+        b.getPixels(g, 0, gw, 0, 0, gw, gh)
+        for (i in g.indices) if (Color.alpha(g[i]) < 128) g[i] = 0
+    }
+
+    private fun bar() = width / tools.size.toFloat()
+    private fun cell() = min(width / gw.toFloat(), (height - bar() * 1.3f) / gh) * zoom
+
+    override fun onDraw(c: Canvas) {
+        c.drawColor(Color.rgb(200, 225, 245))
+        val s = cell(); val bw = bar()
+        paint.color = Color.rgb(170, 200, 225)
+        for (x in 0..gw step 10) c.drawLine(px + x * s, bw * 0.6f + py, px + x * s, bw * 0.6f + py + gh * s, paint)
+        for (i in g.indices) if (g[i] != 0) {
+            val x = px + (i % gw) * s; val y = bw * 0.6f + py + (i / gw) * s
+            paint.color = g[i]; c.drawRect(x, y, x + s + 0.5f, y + s + 0.5f, paint)
+        }
+        paint.textAlign = Paint.Align.CENTER; paint.textSize = bw * 0.2f
+        for (i in tools.indices) {
+            paint.color = if (i == tool) Color.rgb(240, 170, 0) else Color.DKGRAY
+            c.drawRect(i * bw + 3, 3f, (i + 1) * bw - 3, bw * 0.55f, paint)
+            paint.color = Color.WHITE
+            c.drawText(if (i == 7) "SIZE " + brush else tools[i], i * bw + bw / 2, bw * 0.35f, paint)
+        }
+        val cw = width / colors.size.toFloat()
+        for (i in colors.indices) {
+            paint.color = if (i == color) Color.rgb(240, 170, 0) else Color.DKGRAY
+            c.drawRect(i * cw, height - bw * 0.6f, (i + 1) * cw, height.toFloat(), paint)
+            paint.color = colors[i]; c.drawRect(i * cw + 8, height - bw * 0.6f + 8, (i + 1) * cw - 8, height - 8f, paint)
+        }
+    }
+
+    private fun dot(x: Int, y: Int) {
+        for (dy in 0 until brush) for (dx in 0 until brush) {
+            val a = x + dx - brush / 2; val b = y + dy - brush / 2
+            if (a in 0 until gw && b in 0 until gh) g[b * gw + a] = if (tool == 1) 0 else colors[color]
+        }
+    }
+    private fun fill(start: Int) {
+        val old = g[start]; val new = colors[color]
+        if (old == new) return
+        val todo = ArrayDeque<Int>(); todo.add(start)
+        while (todo.isNotEmpty()) {
+            val i = todo.removeLast()
+            if (g[i] != old) continue
+            g[i] = new
+            if (i % gw > 0) todo.add(i - 1)
+            if (i % gw < gw - 1) todo.add(i + 1)
+            if (i >= gw) todo.add(i - gw)
+            if (i < gw * (gh - 1)) todo.add(i + gw)
+        }
+    }
+
+    private fun press(i: Int) {
+        when (i) {
+            4 -> { zoom = if (zoom >= 4f) 1f else zoom * 2f; px = 0f; py = 0f }
+            5 -> if (undo.isNotEmpty()) g = undo.removeAt(undo.lastIndex)
+            6 -> { keep(); g = IntArray(gw * gh) }
+            7 -> brush = if (brush >= 5) 1 else brush + 2
+            8 -> choose()
+            9 -> launch()
+            10 -> { save(); act.finish() }
+            else -> tool = i
+        }
+    }
+    private fun launch() {
+        val used = g.indices.filter { g[it] != 0 }
+        if (used.size < 60) { android.widget.Toast.makeText(act, "Build a bigger ship first", 0).show(); return }
+        save()
+        val top = used.first() / gw; val rows = used.last() / gw - top + 1
+        val part = Bitmap.createBitmap(bitmap(), 0, top, gw, rows)
+        Design.ship = Bitmap.createScaledBitmap(part, gw * TILE, rows * TILE, false)
+        Design.fresh = true; act.finish()
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val x = e.x; val y = e.y; val bw = bar(); val s = cell()
+        val down = e.actionMasked == MotionEvent.ACTION_DOWN
+        if (y < bw * 0.6f) { if (down) press((x / bw).toInt().coerceIn(0, tools.size - 1)) }
+        else if (y > height - bw * 0.6f) { if (down) color = (x / width * colors.size).toInt().coerceIn(0, colors.size - 1) }
+        else if (tool == 3) { if (!down) { px += x - lx; py += y - ly } }
+        else {
+            val gx = floor((x - px) / s).toInt(); val gy = floor((y - py - bw * 0.6f) / s).toInt()
+            if (down) keep()
+            if (tool == 2) { if (down && gx in 0 until gw && gy in 0 until gh) fill(gy * gw + gx) }
+            else {
+                val ox = if (down) gx else floor((lx - px) / s).toInt()
+                val oy = if (down) gy else floor((ly - py - bw * 0.6f) / s).toInt()
+                val n = max(1, max(abs(gx - ox), abs(gy - oy)))
+                for (k in 0..n) dot(ox + (gx - ox) * k / n, oy + (gy - oy) * k / n)
+            }
+        }
+        lx = x; ly = y; invalidate()
+        return true
+    }
+}
+'''.getBytes('UTF-8'))
 put('java/Game.kt', '''package com.cochu.shipsandbox
 
 import android.app.Activity
@@ -288,7 +457,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
     private var index = 0
     private var sea = Sea()
     private var world = load()
-    private val buttons = arrayOf("CUT", "SMASH", "BOMB", "REPAIR", "ZOOM +", "ZOOM -", "SHIPS", "RESET")
+    private val buttons = arrayOf("CUT", "SMASH", "BOMB", "REPAIR", "ZOOM +", "ZOOM -", "SHIPS", "RESET", "BUILD")
     private var tool = 0
     private var menu = false
     private var menuDown = false
@@ -310,9 +479,9 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
 
     private fun load(): World {
         sea = Sea()
-        return World(context.assets.open("ships/" + ships[index]).use { BitmapFactory.decodeStream(it) }, sea)
+        return World(Design.ship ?: context.assets.open("ships/" + ships[index]).use { BitmapFactory.decodeStream(it) }, sea)
     }
-    fun start() { running = true; thread = Thread(this).also { it.start() } }
+    fun start() { if (Design.fresh) { Design.fresh = false; world = load(); camX = 0f; camY = 0f }; running = true; thread = Thread(this).also { it.start() } }
     fun stop() { running = false; thread?.join() }
     private fun scale() = width / 190f * zoom
     private fun wx(v: Float) = (v - width / 2f) / scale() + camX
@@ -416,7 +585,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
             cv.drawText(buttons[i], i * bw + bw / 2, bw * 0.31f, paint)
         }
         paint.textSize = bw * 0.2f
-        cv.drawText(title(index), width / 2f, bw * 0.78f, paint)
+        cv.drawText(if (Design.ship != null) "My Ship" else title(index), width / 2f, bw * 0.78f, paint)
     }
 
     private fun press(i: Int) {
@@ -425,6 +594,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
             5 -> zoom = max(0.4f, zoom / 1.3f)
             6 -> { menu = true; menuDown = false; working = false; panning = false }
             7 -> { world = load(); camX = 0f; camY = 0f }
+            8 -> { working = false; panning = false; context.startActivity(android.content.Intent(context, BuilderActivity::class.java)) }
             else -> tool = i
         }
     }
@@ -437,7 +607,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
                 if (e.actionMasked == MotionEvent.ACTION_DOWN) menuDown = true
                 if (e.actionMasked == MotionEvent.ACTION_UP && menuDown) {
                     val pick = ships.indices.firstOrNull { cell(it).contains(tx, ty) }
-                    if (pick != null) { index = pick; world = load(); camX = 0f; camY = 0f; menu = false }
+                    if (pick != null) { Design.ship = null; index = pick; world = load(); camX = 0f; camY = 0f; menu = false }
                     else if (ty < height * 0.12f) menu = false
                 }
                 return true
@@ -495,8 +665,8 @@ android {
         applicationId 'com.cochu.shipsandbox'
         minSdk 29
         targetSdk 34
-        versionCode 8
-        versionName '8.0'
+        versionCode 9
+        versionName '9.0'
     }
     sourceSets { main {
         manifest.srcFile 'gen/AndroidManifest.xml'
