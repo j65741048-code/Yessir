@@ -13,7 +13,7 @@ repositories { google(); mavenCentral() }
 def put = { String path, byte[] data -> def f = file("gen/$path"); f.parentFile.mkdirs(); f.bytes = data }
 def ship = { String name, List data -> put("assets/ships/$name", data.join('').decodeBase64()) }
 put('AndroidManifest.xml', '''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <application android:label="Cochu Ship Sandbox" android:icon="@drawable/icon">
+  <application android:label="Sinking Ships Physics" android:icon="@drawable/icon">
     <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape"
       android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
@@ -251,6 +251,14 @@ class Sea {
     }
 }
 
+fun thick(b: Bitmap): Bitmap {
+    val out = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+    val c = Canvas(out)
+    for (dx in -4..4 step 2) for (dy in -2..2 step 2) c.drawBitmap(b, dx.toFloat(), dy.toFloat(), null)
+    c.drawBitmap(b, 0f, 0f, null)
+    return out
+}
+
 class World(val tex: Bitmap, private val sea: Sea) {
     val rows = (tex.height + TILE - 1) / TILE
     private val cap = COLS * rows
@@ -264,9 +272,9 @@ class World(val tex: Bitmap, private val sea: Sea) {
     val dead = BooleanArray(cap); val wall = BooleanArray(cap)
     val right = IntArray(cap) { -1 }
     private var m = 0
-    val sa = IntArray(cap * 7); val sb = IntArray(cap * 7); private val rest = FloatArray(cap * 7)
-    val ok = BooleanArray(cap * 7)
-    private val parents = arrayOfNulls<IntArray>(cap * 7)
+    val sa = IntArray(cap * 24); val sb = IntArray(cap * 24); private val rest = FloatArray(cap * 24)
+    val ok = BooleanArray(cap * 24)
+    private val parents = arrayOfNulls<IntArray>(cap * 24)
     private var lift = 3.5f
     private var flip = false
 
@@ -292,6 +300,15 @@ class World(val tex: Bitmap, private val sea: Sea) {
             else if (b > red + 30) { mass[i] = 0.6f; limit[i] = 0.022f }
             else if (red > 190 && g > 190 && b > 190) { mass[i] = 0.75f; limit[i] = 0.035f }
         }
+        val slender = BooleanArray(n) { i ->
+            var near = 0
+            for (dr in -2..2) for (dc in -2..2) {
+                val c = col[i] + dc; val r = row[i] + dr
+                if (c in 0 until COLS && r in 0 until rows && id[r * COLS + c] >= 0) near++
+            }
+            near <= 15 && row[i] < rows * 0.6f
+        }
+        for (i in 0 until n) if (slender[i]) { mass[i] = 0.3f; limit[i] = 0.2f; thin[i] = false }
         // waterline: 30 percent of the ship's area sits below it
         var total = 0f; var weight = 0f
         for (i in 0 until n) { total += size[i]; weight += mass[i] * size[i] }
@@ -332,6 +349,11 @@ class World(val tex: Bitmap, private val sea: Sea) {
             val path = IntArray(4); var at = i; var len = 0
             while (len < 4 && links[at] >= 0) { path[len++] = links[at]; at = sb[links[at]] }
             if (len == 4) parents[add(i, at)] = path
+        }
+        // cross-bracing keeps masts standing instead of folding over
+        for (i in 0 until n) if (slender[i]) for (dr in -4..4) for (dc in -3..3) {
+            val j = at(col[i] + dc, row[i] + dr)
+            if (j >= 0 && max(abs(dr), abs(dc)) >= 2 && (!slender[j] || j > i)) add(i, j)
         }
     }
 
@@ -495,7 +517,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
             animName = name
             anim = try {
                 val strip = context.assets.open("anim/" + name).use { BitmapFactory.decodeStream(it)!! }
-                List(strip.height / w.tex.height) { Bitmap.createBitmap(strip, 0, it * w.tex.height, w.tex.width, w.tex.height) }
+                List(strip.height / w.tex.height) { thick(Bitmap.createBitmap(strip, 0, it * w.tex.height, w.tex.width, w.tex.height)) }
             } catch (e: java.io.IOException) { emptyList<Bitmap>() }
         }
         return if (anim.isEmpty()) w.tex else anim[((System.currentTimeMillis() / 90) % anim.size).toInt()]
@@ -521,7 +543,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
 
     private fun load(): World {
         sea = Sea()
-        return World(Design.ship ?: context.assets.open("ships/" + ships[index]).use { BitmapFactory.decodeStream(it) }, sea)
+        return World(thick(Design.ship ?: context.assets.open("ships/" + ships[index]).use { BitmapFactory.decodeStream(it)!! }), sea)
     }
     fun start() { if (Design.fresh) { Design.fresh = false; world = load(); camX = 0f; camY = 0f }; player?.start(); running = true; thread = Thread(this).also { it.start() } }
     fun stop() { running = false; thread?.join(); player?.pause() }
@@ -727,8 +749,8 @@ android {
         applicationId 'com.cochu.shipsandbox'
         minSdk 29
         targetSdk 34
-        versionCode 12
-        versionName '12.0'
+        versionCode 13
+        versionName '13.0'
     }
     sourceSets { main {
         manifest.srcFile 'gen/AndroidManifest.xml'
