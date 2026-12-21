@@ -81,13 +81,13 @@ class World(val tex: Bitmap, private val sea: Sea) {
     val col = IntArray(cap); val row = IntArray(cap)
     private val mass = FloatArray(cap); private val size = FloatArray(cap); private val inv = FloatArray(cap)
     private val limit = FloatArray(cap); val water = FloatArray(cap); private val leak = BooleanArray(cap)
-    private val thin = BooleanArray(cap); private val loose = BooleanArray(cap); private val wet = BooleanArray(cap)
+    private val thin = BooleanArray(cap); private val wet = BooleanArray(cap)
     val dead = BooleanArray(cap); val wall = BooleanArray(cap)
     val right = IntArray(cap) { -1 }
     private var m = 0
-    val sa = IntArray(cap * 6); val sb = IntArray(cap * 6); private val rest = FloatArray(cap * 6)
-    val ok = BooleanArray(cap * 6)
-    private val parents = arrayOfNulls<IntArray>(cap * 6)
+    val sa = IntArray(cap * 7); val sb = IntArray(cap * 7); private val rest = FloatArray(cap * 7)
+    val ok = BooleanArray(cap * 7)
+    private val parents = arrayOfNulls<IntArray>(cap * 7)
     private var lift = 3.5f
     private var flip = false
 
@@ -140,6 +140,14 @@ class World(val tex: Bitmap, private val sea: Sea) {
             val d = at(c + 1, r + 1); if (d >= 0) add(i, d)
             val f = at(c - 1, r + 1); if (f >= 0) add(i, f)
         }
+        // join every separate piece (rope ends, flags, rails) to the ship so nothing drops off
+        val group = IntArray(n) { it }
+        fun find(i: Int): Int { var j = i; while (group[j] != j) { group[j] = group[group[j]]; j = group[j] }; return j }
+        for (s in 0 until m) group[find(sa[s])] = find(sb[s])
+        for (reach in 2..12) for (i in 0 until n) for (dr in -reach..reach) for (dc in -reach..reach) {
+            val j = at(col[i] + dc, row[i] + dr)
+            if (j >= 0 && find(i) != find(j)) { add(i, j); group[find(i)] = find(j) }
+        }
         for (i in 0 until n) for (dir in 0..1) {
             val links = if (dir == 0) right else down
             val path = IntArray(4); var at = i; var len = 0
@@ -175,13 +183,13 @@ class World(val tex: Bitmap, private val sea: Sea) {
                 if (!ok[s]) continue
                 val a = sa[s]; val b = sb[s]
                 val p = parents[s]
-                if (p != null && (loose[a] || loose[b] || !(ok[p[0]] && ok[p[1]] && ok[p[2]] && ok[p[3]]))) { ok[s] = false; continue }
+                if (p != null && (!(ok[p[0]] && ok[p[1]] && ok[p[2]] && ok[p[3]]))) { ok[s] = false; continue }
                 val ex = x[b] - x[a]; val ey = y[b] - y[a]
                 val len = sqrt(ex * ex + ey * ey)
                 if (len < 0.001f) continue
                 if (pass == 2) {
                     val strain = (len - rest[s]) / rest[s]
-                    val lim = if (loose[a] || loose[b]) 0.6f else min(limit[a], limit[b])
+                    val lim = if (thin[a] || thin[b]) 0.35f else min(limit[a], limit[b]) * 2.5f
                     if (strain > lim || strain < -lim * 2f) { snap(s); continue }
                 }
                 val f = (len - rest[s]) / len / (inv[a] + inv[b])
@@ -221,32 +229,18 @@ class World(val tex: Bitmap, private val sea: Sea) {
     }
     fun touches(px: Float, py: Float) = (0 until n).any { !dead[it] && near(it, px, py, 3f) }
 
-    // damaged masts and ropes lose their stiffness along their whole length
-    private fun collapse(px: Float, py: Float, r: Float) {
-        for (i in 0 until n) if (thin[i] && near(i, px, py, r)) loose[i] = true
-        repeat(60) {
-            for (s in 0 until m) if (ok[s] && parents[s] == null) {
-                val a = sa[s]; val b = sb[s]
-                if (thin[a] && thin[b] && (loose[a] || loose[b])) { loose[a] = true; loose[b] = true }
-            }
-        }
-    }
-
     private fun hole(px: Float, py: Float, r: Float) {
         var hit = false
         for (i in 0 until n) if (!dead[i] && near(i, px, py, r)) { dead[i] = true; water[i] = 0f; hit = true }
         if (!hit) return
         for (s in 0 until m) if (ok[s] && (dead[sa[s]] || dead[sb[s]])) snap(s)
-        collapse(px, py, r + 4f)
         if (py > sea.top(px) - 12f) sea.splash(px, 24f)
     }
 
     fun use(tool: Int, px: Float, py: Float) {
         when (tool) {
             0 -> {
-                var cut = false
-                for (s in 0 until m) if (ok[s] && hypot((x[sa[s]] + x[sb[s]]) / 2 - px, (y[sa[s]] + y[sb[s]]) / 2 - py) < 1.4f) { snap(s); cut = true }
-                if (cut) collapse(px, py, 3f)
+                for (s in 0 until m) if (ok[s] && hypot((x[sa[s]] + x[sb[s]]) / 2 - px, (y[sa[s]] + y[sb[s]]) / 2 - py) < 1.4f) snap(s)
             }
             1 -> hole(px, py, 3.5f)
             2 -> {
@@ -267,7 +261,7 @@ class World(val tex: Bitmap, private val sea: Sea) {
                     val gx = x[a] + col[b] - col[a]; val gy = y[a] + row[b] - row[a]
                     if (hypot(gx - px, gy - py) < 6f) { x[b] = gx; y[b] = gy; vx[b] = vx[a]; vy[b] = vy[a]; dead[b] = false }
                 }
-                for (i in 0 until n) if (near(i, px, py, 6f)) { water[i] = 0f; leak[i] = false; loose[i] = false }
+                for (i in 0 until n) if (near(i, px, py, 6f)) { water[i] = 0f; leak[i] = false }
                 for (s in 0 until m) {
                     val a = sa[s]; val b = sb[s]
                     if (!ok[s] && !dead[a] && !dead[b] && near(a, px, py, 6f) && hypot(x[a] - x[b], y[a] - y[b]) < rest[s] * 1.5f) ok[s] = true
@@ -286,7 +280,7 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
     private var tool = 0
     private var menu = false
     private var menuDown = false
-    private val previews by lazy { ships.map { s -> c.assets.open("ships/" + s).use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 2 })!! } } }
+    private val previews by lazy { ships.map { s -> c.assets.open("ships/" + s).use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 1 })!! } } }
     private var camX = 0f; private var camY = 0f; private var zoom = 1f
     private var tx = 0f; private var ty = 0f; private var lx = 0f; private var ly = 0f
     private var sx = 0f; private var sy = 0f
@@ -376,13 +370,13 @@ class GameView(c: Context) : SurfaceView(c), Runnable {
             var tint = Color.WHITE
             if (w.wall[i]) tint = Color.rgb(150, 150, 150)
             if (w.water[i] > 0.05f) tint = Color.rgb((255 - 170 * w.water[i]).toInt(), (255 - 90 * w.water[i]).toInt(), 255)
-            val halfSize = s * 0.56f
+            val halfSize = s * 0.6f
             for (k in 0 until 6) {
                 val qx = cornerX[k] * halfSize; val qy = cornerY[k] * halfSize
                 verts[count] = px + qx * c - qy * d
                 verts[count + 1] = py + qx * d + qy * c
-                texs[count] = (w.col[i] + 0.5f) * TILE + cornerX[k] * TILE * 0.56f
-                texs[count + 1] = (w.row[i] + 0.5f) * TILE + cornerY[k] * TILE * 0.56f
+                texs[count] = (w.col[i] + 0.5f) * TILE + cornerX[k] * TILE * 0.6f
+                texs[count + 1] = (w.row[i] + 0.5f) * TILE + cornerY[k] * TILE * 0.6f
                 cols[count / 2] = tint
                 count += 2
             }
@@ -490,8 +484,8 @@ android {
         applicationId 'com.cochu.shipsandbox'
         minSdk 29
         targetSdk 34
-        versionCode 5
-        versionName '5.0'
+        versionCode 6
+        versionName '6.0'
     }
     sourceSets { main {
         manifest.srcFile 'gen/AndroidManifest.xml'
