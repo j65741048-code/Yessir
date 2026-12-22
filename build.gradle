@@ -1205,44 +1205,28 @@ fun askName(a: Activity, title: String, hint: String, done: (String) -> Unit) {
     AlertDialog.Builder(a).setTitle(title).setView(box).setPositiveButton("OK") { _, _ -> done(box.text.toString().trim()) }.setNegativeButton("Cancel", null).show()
 }
 
-// GitHub is the server: anyone can read, only collaborators with a key can write
+// workshop is read from GitHub; no keys in the app
 object Hub {
-    private fun call(a: Activity, method: String, url: String, body: String?): String {
+    private fun get(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.requestMethod = method; c.connectTimeout = 15000; c.readTimeout = 20000; c.useCaches = false
-        val k = key(a)
-        if (k.isNotEmpty() && url.startsWith("https://api.github.com/")) c.setRequestProperty("Authorization", "Bearer " + k)
-        if (body != null) { c.doOutput = true; c.outputStream.use { it.write(body.toByteArray()) } }
+        c.connectTimeout = 15000; c.readTimeout = 20000; c.useCaches = false
         if (c.responseCode == 404) return ""
         if (c.responseCode >= 300) throw java.io.IOException("Error " + c.responseCode)
         return c.inputStream.use { String(it.readBytes()) }
     }
-    fun key(a: Activity) = a.getSharedPreferences("hub", 0).getString("key", "")!!
-    fun setKey(a: Activity) = askName(a, "Author key (owners only)", "GitHub token") { a.getSharedPreferences("hub", 0).edit().putString("key", it).apply() }
     private fun api(path: String) = "https://api.github.com/repos/" + REPO + "/contents/" + Uri.encode(path, "/")
     fun bytes(url: String): ByteArray = URL(url).openStream().use { it.readBytes() }
-    private fun file(a: Activity, path: String): Pair<String, String?> {
-        val r = call(a, "GET", api(path), null)
-        if (r.isEmpty()) return "" to null
-        val j = JSONObject(r)
-        return String(Base64.decode(j.getString("content"), Base64.DEFAULT)) to j.getString("sha")
-    }
-    fun news(a: Activity) = file(a, "news.txt").first
-    private fun put(a: Activity, path: String, data: ByteArray, sha: String?) {
-        val j = JSONObject().put("message", "Update " + path).put("content", Base64.encodeToString(data, Base64.NO_WRAP))
-        if (sha != null) j.put("sha", sha)
-        if (call(a, "PUT", api(path), j.toString()).isEmpty()) throw java.io.IOException("No write access")
-    }
-    fun post(a: Activity, text: String) {
-        val old = file(a, "news.txt")
-        put(a, "news.txt", (text + "\\n\\n" + old.first).toByteArray(), old.second)
-    }
-    fun publish(a: Activity, name: String, data: ByteArray) {
-        val path = "workshop/" + name + EXT
-        put(a, path, data, file(a, path).second)
+    // Google Doc: "anyone with the link: Viewer", editors = the two owner Gmails
+    private const val NEWS_DOC = "PASTE_DOC_ID_HERE"
+    fun news(): String {
+        if (NEWS_DOC.startsWith("PASTE")) return ""
+        val c = URL("https://docs.google.com/document/d/" + NEWS_DOC + "/export?format=txt").openConnection() as HttpURLConnection
+        c.connectTimeout = 15000; c.readTimeout = 20000; c.useCaches = false
+        if (c.responseCode != 200 || c.contentType?.startsWith("text/plain") != true) throw java.io.IOException("News is not available")
+        return c.inputStream.use { String(it.readBytes()) }.removePrefix("\\uFEFF").trim()
     }
     fun workshop(a: Activity): List<Pair<String, String>> {
-        val r = call(a, "GET", api("workshop"), null)
+        val r = get(api("workshop"))
         if (r.isEmpty()) return emptyList()
         val j = JSONArray(r)
         return (0 until j.length()).map { j.getJSONObject(it) }.filter { it.getString("name").endsWith(EXT) }
@@ -1261,32 +1245,34 @@ class NewsActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         val root = FrameLayout(this); root.setBackgroundColor(Color.rgb(20, 30, 45))
-        val art = ImageView(this); art.setImageBitmap(assets.open("ui/news.png").use { BitmapFactory.decodeStream(it) })
-        art.scaleType = ImageView.ScaleType.FIT_XY
+        val pic = assets.open("ui/news.png").use { BitmapFactory.decodeStream(it) }
+        val art = ImageView(this); art.setImageBitmap(pic)
+        art.scaleType = ImageView.ScaleType.FIT_CENTER
         root.addView(art, FrameLayout.LayoutParams(-1, -1))
-        val dm = resources.displayMetrics
         text = TextView(this); text.textSize = 17f; text.setTextColor(Color.BLACK)
         val scroll = ScrollView(this); scroll.addView(text)
         val lp = FrameLayout.LayoutParams(-1, -1)
-        lp.setMargins((dm.widthPixels * 0.2f).toInt(), (dm.heightPixels * 0.36f).toInt(), (dm.widthPixels * 0.15f).toInt(), (dm.heightPixels * 0.22f).toInt())
         root.addView(scroll, lp)
+        root.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            val k = min((r - l).toFloat() / pic.width, (b - t).toFloat() / pic.height)
+            val w = pic.width * k; val h = pic.height * k
+            val x = (r - l - w) / 2; val y = (b - t - h) / 2
+            val left = (x + w * 0.2f).toInt(); val top = (y + h * 0.36f).toInt()
+            if (lp.leftMargin != left || lp.topMargin != top) {
+                lp.setMargins(left, top, (x + w * 0.15f).toInt(), (y + h * 0.22f).toInt())
+                scroll.post { scroll.requestLayout() }
+            }
+        }
         val bar = LinearLayout(this)
         fun button(t: String, f: () -> Unit) { val v = Button(this); v.text = t; v.setOnClickListener { f() }; bar.addView(v) }
         button("Back") { finish() }
         button("Refresh") { load() }
-        button("Post news") {
-            if (Hub.key(this).isEmpty()) Hub.setKey(this)
-            else askName(this, "New post", "Write the news") { t ->
-                if (t.isNotEmpty()) Hub.run(this, { Hub.post(this, t) }) { text.text = t + "\\n\\n" + text.text }
-            }
-        }
-        button("Author key") { Hub.setKey(this) }
         root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         setContentView(root); load()
     }
     private fun load() {
         text.text = "Loading..."
-        Hub.run(this, { Hub.news(this) }) { text.text = it.ifEmpty { "No news yet." } }
+        Hub.run(this, { Hub.news() }) { text.text = it.ifEmpty { "No news yet." } }
     }
 }
 
@@ -1301,7 +1287,6 @@ class WorkshopActivity : Activity() {
         button("Back") { finish() }
         button("Workshop") { mine = false; load() }
         button("Upload my ships") { mine = true; load() }
-        button("Author key") { Hub.setKey(this) }
         page.addView(bar)
         grid = GridLayout(this); grid.columnCount = 4
         val scroll = ScrollView(this); scroll.addView(grid); page.addView(scroll)
@@ -1343,17 +1328,11 @@ class WorkshopActivity : Activity() {
         }
     }
     private fun upload(name: String, uri: Uri) {
-        if (Hub.key(this).isNotEmpty()) {
-            Hub.run(this, { Hub.publish(this, name, contentResolver.openInputStream(uri)!!.use { it.readBytes() }) }) {
-                Toast.makeText(this, name + " is in the workshop", 1).show()
-            }
-        } else {
-            val send = Intent(Intent.ACTION_SEND).setType("application/octet-stream")
-                .putExtra(Intent.EXTRA_EMAIL, arrayOf("sinkingshipsphysics@gmail.com"))
-                .putExtra(Intent.EXTRA_SUBJECT, "Workshop ship: " + name)
-                .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            startActivity(Intent.createChooser(send, "Send your ship for the workshop"))
-        }
+        val send = Intent(Intent.ACTION_SEND).setType("application/octet-stream")
+            .putExtra(Intent.EXTRA_EMAIL, arrayOf("sinkingshipsphysics@gmail.com"))
+            .putExtra(Intent.EXTRA_SUBJECT, "Workshop ship: " + name)
+            .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(send, "Send your ship for the workshop"))
     }
 }
 '''.getBytes('UTF-8'))
@@ -1365,8 +1344,8 @@ android {
         applicationId 'com.cochu.shipsandbox'
         minSdk 29
         targetSdk 34
-        versionCode 22
-        versionName '21.0'
+        versionCode 23
+        versionName '22.0'
     }
     sourceSets { main {
         manifest.srcFile 'gen/AndroidManifest.xml'
@@ -1374,8 +1353,16 @@ android {
         res.srcDirs = ['gen/res']
         assets.srcDirs = ['gen/assets']
     } }
+    signingConfigs { upload {
+        if (project.hasProperty('KEYSTORE')) {
+            storeFile file(project.property('KEYSTORE'))
+            storePassword project.property('KEYSTORE_PASSWORD')
+            keyAlias project.property('KEY_ALIAS')
+            keyPassword project.property('KEY_PASSWORD')
+        }
+    } }
     buildTypes { debug { debuggable false }
-        release { signingConfig signingConfigs.debug } }
+        release { signingConfig project.hasProperty('KEYSTORE') ? signingConfigs.upload : signingConfigs.debug } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 }
