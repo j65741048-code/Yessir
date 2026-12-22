@@ -1205,7 +1205,65 @@ fun askName(a: Activity, title: String, hint: String, done: (String) -> Unit) {
     AlertDialog.Builder(a).setTitle(title).setView(box).setPositiveButton("OK") { _, _ -> done(box.text.toString().trim()) }.setNegativeButton("Cancel", null).show()
 }
 
-// workshop is read from GitHub; no keys in the app
+// accounts: Firebase email sign in. These two values are public, security is in firestore.rules
+object Account {
+    private const val KEY = "PASTE_API_KEY"
+    private const val PROJECT = "PASTE_PROJECT_ID"
+    const val DB = "https://firestore.googleapis.com/v1/projects/" + PROJECT + "/databases/(default)/documents/"
+    private const val AUTH = "https://identitytoolkit.googleapis.com/v1/accounts:"
+    private fun prefs(c: Context) = c.getSharedPreferences("account", 0)
+    fun email(c: Context) = prefs(c).getString("email", "")!!
+    fun send(url: String, body: String?, token: String? = null, type: String = "application/json"): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000; c.readTimeout = 20000; c.useCaches = false
+        if (token != null) c.setRequestProperty("Authorization", "Bearer " + token)
+        if (body != null) { c.requestMethod = "POST"; c.doOutput = true; c.setRequestProperty("Content-Type", type); c.outputStream.use { it.write(body.toByteArray()) } }
+        val code = c.responseCode
+        if (code == 404) return ""
+        if (code == 403) throw java.io.IOException("Not allowed. Verify your email first")
+        if (code == 409) throw java.io.IOException("That name is taken")
+        if (code >= 300) {
+            val why = c.errorStream?.use { String(it.readBytes()) } ?: ""
+            throw java.io.IOException(try { JSONObject(why).getJSONObject("error").getString("message") } catch (e: Exception) { "Error " + code })
+        }
+        return c.inputStream.use { String(it.readBytes()) }
+    }
+    // a fresh token each time, so a newly verified email counts right away
+    fun token(c: Context): Pair<String, String> {
+        val r = prefs(c).getString("refresh", "")!!
+        if (r.isEmpty()) throw java.io.IOException("Sign in first")
+        val j = JSONObject(send("https://securetoken.googleapis.com/v1/token?key=" + KEY,
+            "grant_type=refresh_token&refresh_token=" + Uri.encode(r), null, "application/x-www-form-urlencoded"))
+        return j.getString("id_token") to j.getString("user_id")
+    }
+    fun isOwner(c: Context): Boolean = try { send(DB + "owner/check", null, token(c).first); true } catch (e: Exception) { false }
+    fun dialog(a: Activity, done: () -> Unit) {
+        if (email(a).isNotEmpty()) {
+            AlertDialog.Builder(a).setTitle(email(a)).setPositiveButton("Sign out") { _, _ -> prefs(a).edit().clear().apply(); done() }
+                .setNegativeButton("Close", null).show()
+            return
+        }
+        val mail = EditText(a); mail.hint = "Email"; mail.setSingleLine(); mail.inputType = 33
+        val pass = EditText(a); pass.hint = "Password for this game (6+ letters)"; pass.setSingleLine(); pass.inputType = 129
+        val box = LinearLayout(a); box.orientation = LinearLayout.VERTICAL; box.addView(mail); box.addView(pass)
+        fun go(signUp: Boolean) {
+            val m = mail.text.toString().trim(); val p = pass.text.toString()
+            Hub.run(a, {
+                val body = JSONObject().put("email", m).put("password", p).put("returnSecureToken", true)
+                val j = JSONObject(send(AUTH + (if (signUp) "signUp" else "signInWithPassword") + "?key=" + KEY, body.toString()))
+                if (signUp) send(AUTH + "sendOobCode?key=" + KEY, JSONObject().put("requestType", "VERIFY_EMAIL").put("idToken", j.getString("idToken")).toString())
+                prefs(a).edit().putString("email", m).putString("refresh", j.getString("refreshToken")).apply()
+            }) {
+                if (signUp) Toast.makeText(a, "Check your email and tap the link", 1).show()
+                done()
+            }
+        }
+        AlertDialog.Builder(a).setTitle("Account").setView(box).setPositiveButton("Sign in") { _, _ -> go(false) }
+            .setNeutralButton("Sign up") { _, _ -> go(true) }.setNegativeButton("Cancel", null).show()
+    }
+}
+
+// old workshop ships come from GitHub, news and new ships from Firebase
 object Hub {
     private fun get(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -1215,17 +1273,30 @@ object Hub {
         return c.inputStream.use { String(it.readBytes()) }
     }
     private fun api(path: String) = "https://api.github.com/repos/" + REPO + "/contents/" + Uri.encode(path, "/")
-    fun bytes(url: String): ByteArray = URL(url).openStream().use { it.readBytes() }
-    // Google Doc: "anyone with the link: Viewer", editors = the two owner Gmails
-    private const val NEWS_DOC = "PASTE_DOC_ID_HERE"
-    fun news(): String {
-        if (NEWS_DOC.startsWith("PASTE")) return ""
-        val c = URL("https://docs.google.com/document/d/" + NEWS_DOC + "/export?format=txt").openConnection() as HttpURLConnection
-        c.connectTimeout = 15000; c.readTimeout = 20000; c.useCaches = false
-        if (c.responseCode != 200 || c.contentType?.startsWith("text/plain") != true) throw java.io.IOException("News is not available")
-        return c.inputStream.use { String(it.readBytes()) }.removePrefix("\\uFEFF").trim()
+    fun bytes(url: String): ByteArray = if (url.startsWith("data:")) Base64.decode(url.substring(5), Base64.DEFAULT) else URL(url).openStream().use { it.readBytes() }
+    private fun docs(path: String): List<JSONObject> {
+        val r = Account.send(Account.DB + path, null)
+        val j = if (r.isEmpty()) null else JSONObject(r).optJSONArray("documents")
+        return if (j == null) emptyList() else (0 until j.length()).map { j.getJSONObject(it) }
+    }
+    private fun value(d: JSONObject, field: String, type: String) = d.getJSONObject("fields").getJSONObject(field).getString(type)
+    fun news() = docs("news?pageSize=50&orderBy=time%20desc").joinToString("\\n\\n") { value(it, "text", "stringValue") }
+    fun post(a: Activity, text: String) {
+        val f = JSONObject().put("text", JSONObject().put("stringValue", text))
+            .put("time", JSONObject().put("integerValue", System.currentTimeMillis().toString()))
+        Account.send(Account.DB + "news", JSONObject().put("fields", f).toString(), Account.token(a).first)
+    }
+    fun publish(a: Activity, name: String, data: ByteArray) {
+        val (token, uid) = Account.token(a)
+        val f = JSONObject().put("data", JSONObject().put("bytesValue", Base64.encodeToString(data, Base64.NO_WRAP)))
+            .put("owner", JSONObject().put("stringValue", uid))
+        Account.send(Account.DB + "ships?documentId=" + Uri.encode(name), JSONObject().put("fields", f).toString(), token)
     }
     fun workshop(a: Activity): List<Pair<String, String>> {
+        val old = try { github() } catch (e: Exception) { emptyList<Pair<String, String>>() }
+        return old + docs("ships?pageSize=100").map { Uri.decode(it.getString("name").substringAfterLast('/')) to "data:" + value(it, "data", "bytesValue") }
+    }
+    private fun github(): List<Pair<String, String>> {
         val r = get(api("workshop"))
         if (r.isEmpty()) return emptyList()
         val j = JSONArray(r)
@@ -1267,6 +1338,19 @@ class NewsActivity : Activity() {
         fun button(t: String, f: () -> Unit) { val v = Button(this); v.text = t; v.setOnClickListener { f() }; bar.addView(v) }
         button("Back") { finish() }
         button("Refresh") { load() }
+        var post: Button? = null
+        fun checkOwner() {
+            post?.visibility = View.GONE
+            Hub.run(this, { Account.isOwner(this) }) { if (it) post?.visibility = View.VISIBLE }
+        }
+        button("Account") { Account.dialog(this) { checkOwner() } }
+        button("Post news") {
+            askName(this, "New post", "Write the news") { t ->
+                if (t.isNotEmpty()) Hub.run(this, { Hub.post(this, t) }) { load() }
+            }
+        }
+        post = bar.getChildAt(bar.childCount - 1) as Button
+        checkOwner()
         root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         setContentView(root); load()
     }
@@ -1287,6 +1371,7 @@ class WorkshopActivity : Activity() {
         button("Back") { finish() }
         button("Workshop") { mine = false; load() }
         button("Upload my ships") { mine = true; load() }
+        button("Account") { Account.dialog(this) {} }
         page.addView(bar)
         grid = GridLayout(this); grid.columnCount = 4
         val scroll = ScrollView(this); scroll.addView(grid); page.addView(scroll)
@@ -1328,11 +1413,10 @@ class WorkshopActivity : Activity() {
         }
     }
     private fun upload(name: String, uri: Uri) {
-        val send = Intent(Intent.ACTION_SEND).setType("application/octet-stream")
-            .putExtra(Intent.EXTRA_EMAIL, arrayOf("sinkingshipsphysics@gmail.com"))
-            .putExtra(Intent.EXTRA_SUBJECT, "Workshop ship: " + name)
-            .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivity(Intent.createChooser(send, "Send your ship for the workshop"))
+        if (Account.email(this).isEmpty()) { Account.dialog(this) {}; return }
+        Hub.run(this, { Hub.publish(this, name, contentResolver.openInputStream(uri)!!.use { it.readBytes() }) }) {
+            Toast.makeText(this, name + " is in the workshop", 1).show()
+        }
     }
 }
 '''.getBytes('UTF-8'))
